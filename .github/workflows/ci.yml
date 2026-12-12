@@ -1,0 +1,156 @@
+name: MemTrace CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-test-e2e:
+    runs-on: ubuntu-24.04
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: memtrace
+          POSTGRES_PASSWORD: memtrace
+          POSTGRES_DB: memtrace
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U memtrace -d memtrace"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: pip install -r python/requirements.txt
+
+      - name: Configure and build C++17 parser + GoogleTest (Debug + Sanitizers)
+        run: |
+          cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug -DMEMTRACE_ENABLE_SANITIZERS=ON
+          cmake --build build-debug -j
+
+      - name: Run GoogleTest suite
+        run: ctest --test-dir build-debug --output-on-failure
+
+      - name: Build C++17 parser (Release)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DMEMTRACE_BUILD_TESTS=OFF
+          cmake --build build -j
+
+      - name: Run Python unit tests (pytest)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/python
+        run: pytest python/tests -v
+
+      - name: End-to-end pipeline, held-out assertions, and PostgreSQL API verification
+        env:
+          PYTHONPATH: ${{ github.workspace }}/python
+          DATABASE_URL: postgresql://memtrace:memtrace@127.0.0.1:5432/memtrace
+        run: |
+          set -euo pipefail
+          mkdir -p ci_work/baseline
+
+          # 1. Fit golden baseline (10 clean batches, 60,000 records each)
+          python3 -m memtrace.generator suite --split baseline --out-dir ci_work/baseline --records 60000
+          BASE_CSVS=()
+          for tsv in ci_work/baseline/baseline_*.tsv; do
+            csv="${tsv%.tsv}.csv"
+            ./build/memtrace_parser --input "$tsv" --output "$csv" --threads 4 >/dev/null
+            BASE_CSVS+=("$csv")
+          done
+          python3 -m memtrace.baseline --csvs "${BASE_CSVS[@]}" --output ci_work/golden_baseline.json
+
+          # 2. Generate clean, faulty, and malformed-mixed batches (fixed seeds)
+          python3 -m memtrace.generator batch --output ci_work/clean.tsv --seed 701 --records 60000 --batch-id ci_clean_701
+          python3 -m memtrace.generator batch --output ci_work/faulty.tsv --seed 702 --records 60000 --batch-id ci_faulty_702 --faults stuck_bank latency_regression temp_burst
+          python3 -m memtrace.generator batch --output ci_work/malformed.tsv --seed 703 --records 1000 --batch-id ci_malformed_703 --malformed 50
+
+          # 3. Parse all three and assert valid + malformed == total_lines == wc -l
+          for name in clean faulty malformed; do
+            ./build/memtrace_parser --input "ci_work/${name}.tsv" --output "ci_work/${name}.csv" --summary "ci_work/${name}.summary.json" --threads 4
+            EXPECTED_LINES="$(wc -l < "ci_work/${name}.tsv")"
+            python3 - "ci_work/${name}.summary.json" "$EXPECTED_LINES" <<'PY'
+          import json, sys
+          from pathlib import Path
+          s = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          exp = int(sys.argv[2])
+          assert s["total_lines"] == exp, f"{s['total_lines']} != {exp}"
+          assert s["valid_records"] + s["malformed_records"] == s["total_lines"], s
+          PY
+          done
+
+          # 4. Analyze clean & faulty batches and assert detection expectations
+          python3 -m memtrace.analyzer --csv ci_work/clean.csv --baseline ci_work/golden_baseline.json --batch-id ci_clean_701 --summary ci_work/clean.summary.json --output ci_work/clean.report.json
+          python3 -m memtrace.analyzer --csv ci_work/faulty.csv --baseline ci_work/golden_baseline.json --batch-id ci_faulty_702 --summary ci_work/faulty.summary.json --output ci_work/faulty.report.json
+          python3 -m memtrace.analyzer --csv ci_work/malformed.csv --baseline ci_work/golden_baseline.json --batch-id ci_malformed_703 --summary ci_work/malformed.summary.json --output ci_work/malformed.report.json
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          clean = json.loads(Path("ci_work/clean.report.json").read_text())
+          faulty = json.loads(Path("ci_work/faulty.report.json").read_text())
+          mal = json.loads(Path("ci_work/malformed.report.json").read_text())
+          assert clean["regression_detected"] is False, clean
+          assert faulty["regression_detected"] is True, faulty
+          assert set(["STUCK_BANK", "LATENCY_P99_REGRESSION", "TEMPERATURE_LINKED_BURST"]).issubset(set(faulty["fault_flags"])), faulty["fault_flags"]
+          assert mal["malformed_records"] == 50, mal
+          assert mal["data_quality_warning"] is True, mal
+          PY
+
+          # 5. Start FastAPI against live PostgreSQL, wait on GET /health, POST & query endpoints
+          uvicorn memtrace.api.app:app --host 127.0.0.1 --port 8000 &
+          API_PID=$!
+          trap 'kill $API_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8000/health >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8000/health
+
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error
+          from pathlib import Path
+
+          for name in ("clean", "faulty"):
+              rep = json.loads(Path(f"ci_work/{name}.report.json").read_text())
+              payload = {
+                  "batch_id": rep["batch_id"],
+                  "valid_records": rep["valid_records"],
+                  "total_lines": rep["total_lines"],
+                  "malformed_records": rep["malformed_records"],
+                  "regression_detected": rep["regression_detected"],
+                  "report_json": rep,
+              }
+              req = urllib.request.Request(
+                  "http://127.0.0.1:8000/batches",
+                  data=json.dumps(payload, allow_nan=False).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(req) as resp:
+                  assert resp.status == 201, resp.status
+
+          with urllib.request.urlopen("http://127.0.0.1:8000/batches/ci_faulty_702/report") as resp:
+              body = json.loads(resp.read())
+              assert body["regression_detected"] is True
+
+          with urllib.request.urlopen("http://127.0.0.1:8000/regressions") as resp:
+              regs = json.loads(resp.read())
+              assert len(regs) == 1 and regs[0]["batch_id"] == "ci_faulty_702", regs
+          PY
