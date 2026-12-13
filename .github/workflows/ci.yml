@@ -7,6 +7,37 @@ on:
     branches: [ main, master ]
 
 jobs:
+  cpp-asan-ubsan:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure and build C++17 (Debug + ASan/UBSan)
+        run: |
+          cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug -DMEMTRACE_SANITIZER=ASAN_UBSAN
+          cmake --build build-asan -j
+
+      - name: Run GoogleTest suite (ASan/UBSan)
+        run: ctest --test-dir build-asan --output-on-failure
+
+  cpp-tsan:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure ASLR entropy for ThreadSanitizer on Linux 6.x
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+
+      - name: Configure and build C++17 (Debug + ThreadSanitizer)
+        run: |
+          cmake -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DMEMTRACE_SANITIZER=TSAN
+          cmake --build build-tsan -j
+
+      - name: Run GoogleTest suite (ThreadSanitizer)
+        run: ctest --test-dir build-tsan --output-on-failure
+
   build-test-e2e:
     runs-on: ubuntu-24.04
 
@@ -37,25 +68,20 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r python/requirements.txt
 
-      - name: Configure and build C++17 parser + GoogleTest (Debug + Sanitizers)
+      - name: Build C++17 parser & query tools (Release)
         run: |
-          cmake -B build-debug -DCMAKE_BUILD_TYPE=Debug -DMEMTRACE_ENABLE_SANITIZERS=ON
-          cmake --build build-debug -j
-
-      - name: Run GoogleTest suite
-        run: ctest --test-dir build-debug --output-on-failure
-
-      - name: Build C++17 parser (Release)
-        run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release -DMEMTRACE_BUILD_TESTS=OFF
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
+
+      - name: Run GoogleTest suite (Release)
+        run: ctest --test-dir build --output-on-failure
 
       - name: Run Python unit tests (pytest)
         env:
           PYTHONPATH: ${{ github.workspace }}/python
         run: pytest python/tests -v
 
-      - name: End-to-end pipeline, held-out assertions, and PostgreSQL API verification
+      - name: End-to-end pipeline, TimeIndex query parity, and PostgreSQL API verification
         env:
           PYTHONPATH: ${{ github.workspace }}/python
           DATABASE_URL: postgresql://memtrace:memtrace@127.0.0.1:5432/memtrace
@@ -63,7 +89,6 @@ jobs:
           set -euo pipefail
           mkdir -p ci_work/baseline
 
-          # 1. Fit golden baseline (10 clean batches, 60,000 records each)
           python3 -m memtrace.generator suite --split baseline --out-dir ci_work/baseline --records 60000
           BASE_CSVS=()
           for tsv in ci_work/baseline/baseline_*.tsv; do
@@ -73,14 +98,12 @@ jobs:
           done
           python3 -m memtrace.baseline --csvs "${BASE_CSVS[@]}" --output ci_work/golden_baseline.json
 
-          # 2. Generate clean, faulty, and malformed-mixed batches (fixed seeds)
           python3 -m memtrace.generator batch --output ci_work/clean.tsv --seed 701 --records 60000 --batch-id ci_clean_701
           python3 -m memtrace.generator batch --output ci_work/faulty.tsv --seed 702 --records 60000 --batch-id ci_faulty_702 --faults stuck_bank latency_regression temp_burst
           python3 -m memtrace.generator batch --output ci_work/malformed.tsv --seed 703 --records 1000 --batch-id ci_malformed_703 --malformed 50
 
-          # 3. Parse all three and assert valid + malformed == total_lines == wc -l
           for name in clean faulty malformed; do
-            ./build/memtrace_parser --input "ci_work/${name}.tsv" --output "ci_work/${name}.csv" --summary "ci_work/${name}.summary.json" --threads 4
+            ./build/memtrace_parser --input "ci_work/${name}.tsv" --output "ci_work/${name}.csv" --summary "ci_work/${name}.summary.json" --index "ci_work/${name}.idx" --threads 4
             EXPECTED_LINES="$(wc -l < "ci_work/${name}.tsv")"
             python3 - "ci_work/${name}.summary.json" "$EXPECTED_LINES" <<'PY'
           import json, sys
@@ -92,7 +115,18 @@ jobs:
           PY
           done
 
-          # 4. Analyze clean & faulty batches and assert detection expectations
+          # Verify memtrace_query indexed vs brute-force CLI parity on faulty batch
+          ./build/memtrace_query --input ci_work/faulty.tsv --index ci_work/faulty.idx --from 2026-12-13T12:01:00.000Z --to 2026-12-13T12:05:00.000Z --bank 3 > ci_work/q_idx.json
+          ./build/memtrace_query --input ci_work/faulty.tsv --from 2026-12-13T12:01:00.000Z --to 2026-12-13T12:05:00.000Z --bank 3 --brute-force > ci_work/q_bf.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          a = json.loads(Path("ci_work/q_idx.json").read_text())
+          b = json.loads(Path("ci_work/q_bf.json").read_text())
+          for k in ("count", "min_latency_ns", "max_latency_ns", "correctable_ecc", "uncorrectable_ecc"):
+              assert a[k] == b[k], (k, a, b)
+          PY
+
           python3 -m memtrace.analyzer --csv ci_work/clean.csv --baseline ci_work/golden_baseline.json --batch-id ci_clean_701 --summary ci_work/clean.summary.json --output ci_work/clean.report.json
           python3 -m memtrace.analyzer --csv ci_work/faulty.csv --baseline ci_work/golden_baseline.json --batch-id ci_faulty_702 --summary ci_work/faulty.summary.json --output ci_work/faulty.report.json
           python3 -m memtrace.analyzer --csv ci_work/malformed.csv --baseline ci_work/golden_baseline.json --batch-id ci_malformed_703 --summary ci_work/malformed.summary.json --output ci_work/malformed.report.json
@@ -110,7 +144,6 @@ jobs:
           assert mal["data_quality_warning"] is True, mal
           PY
 
-          # 5. Start FastAPI against live PostgreSQL, wait on GET /health, POST & query endpoints
           uvicorn memtrace.api.app:app --host 127.0.0.1 --port 8000 &
           API_PID=$!
           trap 'kill $API_PID 2>/dev/null || true' EXIT
@@ -124,7 +157,7 @@ jobs:
           curl -sf http://127.0.0.1:8000/health
 
           python3 - <<'PY'
-          import json, urllib.request, urllib.error
+          import json, urllib.request
           from pathlib import Path
 
           for name in ("clean", "faulty"):

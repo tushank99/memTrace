@@ -12,7 +12,8 @@ namespace {
 
 void print_usage(const char* prog) {
     std::cerr << "Usage: " << prog
-              << " --input <path.tsv> [--output <clean.csv>] [--summary <summary.json>] [--threads N]\n";
+              << " --input <path.tsv> [--output <clean.csv>] [--summary <summary.json>]"
+              << " [--index <path.idx>] [--threads N]\n";
 }
 
 }  // namespace
@@ -21,6 +22,7 @@ int main(int argc, char* argv[]) {
     std::string input_path;
     std::string output_csv_path;
     std::string summary_json_path;
+    std::string output_index_path;
     size_t threads = std::max<size_t>(1, std::thread::hardware_concurrency());
 
     for (int i = 1; i < argc; ++i) {
@@ -31,6 +33,8 @@ int main(int argc, char* argv[]) {
             output_csv_path = argv[++i];
         } else if (arg == "--summary" && i + 1 < argc) {
             summary_json_path = argv[++i];
+        } else if (arg == "--index" && i + 1 < argc) {
+            output_index_path = argv[++i];
         } else if (arg == "--threads" && i + 1 < argc) {
             long parsed = std::strtol(argv[++i], nullptr, 10);
             if (parsed <= 0) {
@@ -54,8 +58,8 @@ int main(int argc, char* argv[]) {
     }
 
     try {
-        memtrace::ParseSummary summary =
-            memtrace::parse_file_multithreaded(input_path, output_csv_path, threads);
+        memtrace::ParseSummary summary = memtrace::parse_file_multithreaded(
+            input_path, output_csv_path, threads, output_index_path);
         std::string json = memtrace::summary_to_json(summary);
 
         if (!summary_json_path.empty()) {

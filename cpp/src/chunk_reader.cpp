@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "memtrace/line_parser.hpp"
+#include "memtrace/time_index.hpp"
 
 namespace memtrace {
 
@@ -68,6 +69,7 @@ struct WorkerResult {
     std::string out_buf;
     std::filesystem::path spill_path;
     bool used_spill = false;
+    TimeIndexBuilder index_builder{1, 128};
     std::exception_ptr error;
 };
 
@@ -127,6 +129,7 @@ void process_range(const std::string& input_path,
                    uint64_t end,
                    size_t worker_id,
                    bool emit_output,
+                   bool build_index,
                    WorkerResult& res) {
     if (start >= end) {
         return;
@@ -147,7 +150,7 @@ void process_range(const std::string& input_path,
     carry.reserve(kMaxLineLength + 2);
     bool line_too_long = false;
 
-    auto handle_line = [&](std::string_view raw_line) {
+    auto handle_line = [&](std::string_view raw_line, uint64_t line_start_off, uint64_t line_end_off) {
         if (!raw_line.empty() && raw_line.back() == '\r') {
             raw_line.remove_suffix(1);
         }
@@ -161,6 +164,9 @@ void process_range(const std::string& input_path,
         MalformedReason reason = MalformedReason::EmptyLine;
         if (parse_line(raw_line, rec, reason)) {
             ++res.valid_records;
+            if (build_index) {
+                res.index_builder.add_record(rec, line_start_off, line_end_off);
+            }
             if (emit_output) {
                 append_csv_row(res.out_buf, rec);
                 if (res.out_buf.size() >= kFlushThresholdBytes) {
@@ -174,6 +180,9 @@ void process_range(const std::string& input_path,
     };
 
     uint64_t remaining = end - start;
+    uint64_t buf_file_offset = start;
+    uint64_t line_start_offset = start;
+
     while (remaining > 0) {
         size_t to_read = static_cast<size_t>(
             std::min<uint64_t>(read_buf.size(), remaining));
@@ -204,32 +213,37 @@ void process_range(const std::string& input_path,
 
             size_t nl_idx = static_cast<const char*>(nl) - read_buf.data();
             size_t seg_len = nl_idx - seg_start;
+            uint64_t line_end_offset = buf_file_offset + static_cast<uint64_t>(nl_idx) + 1;
 
             if (line_too_long) {
-                handle_line(std::string_view{});
+                handle_line(std::string_view{}, line_start_offset, line_end_offset);
                 line_too_long = false;
                 carry.clear();
             } else if (!carry.empty()) {
                 if (carry.size() + seg_len > kMaxLineLength + 1) {
                     line_too_long = true;
                     carry.clear();
-                    handle_line(std::string_view{});
+                    handle_line(std::string_view{}, line_start_offset, line_end_offset);
                     line_too_long = false;
                 } else {
                     carry.append(read_buf.data() + seg_start, seg_len);
-                    handle_line(carry);
+                    handle_line(carry, line_start_offset, line_end_offset);
                     carry.clear();
                 }
             } else {
-                handle_line(std::string_view(read_buf.data() + seg_start, seg_len));
+                handle_line(std::string_view(read_buf.data() + seg_start, seg_len),
+                            line_start_offset,
+                            line_end_offset);
             }
+            line_start_offset = line_end_offset;
             seg_start = nl_idx + 1;
         }
+        buf_file_offset += static_cast<uint64_t>(got);
     }
 
     // Final line at EOF without trailing '\n'
     if (line_too_long || !carry.empty()) {
-        handle_line(carry);
+        handle_line(carry, line_start_offset, end);
         carry.clear();
         line_too_long = false;
     }
@@ -264,7 +278,8 @@ void append_file_contents(const std::filesystem::path& src_path, std::ofstream& 
 
 ParseSummary parse_file_multithreaded(const std::string& input_path,
                                       const std::string& output_csv_path,
-                                      size_t threads) {
+                                      size_t threads,
+                                      const std::string& output_index_path) {
     auto t0 = std::chrono::steady_clock::now();
 
     std::error_code ec;
@@ -297,12 +312,13 @@ ParseSummary parse_file_multithreaded(const std::string& input_path,
     }
 
     const bool emit_output = !is_null_sink(output_csv_path);
+    const bool build_index = !output_index_path.empty();
     std::vector<WorkerResult> results(num_workers);
     TempFileGuard temp_guard{results};
 
     if (file_size > 0) {
         if (num_workers == 1) {
-            process_range(input_path, boundaries[0], boundaries[1], 0, emit_output, results[0]);
+            process_range(input_path, boundaries[0], boundaries[1], 0, emit_output, build_index, results[0]);
         } else {
             std::vector<std::thread> workers;
             workers.reserve(num_workers);
@@ -316,6 +332,7 @@ ParseSummary parse_file_multithreaded(const std::string& input_path,
                                           boundaries[i + 1],
                                           i,
                                           emit_output,
+                                          build_index,
                                           results[i]);
                         } catch (...) {
                             results[i].error = std::current_exception();
@@ -329,6 +346,16 @@ ParseSummary parse_file_multithreaded(const std::string& input_path,
                 }
             }
         }
+    }
+
+    if (build_index) {
+        std::vector<TimeIndexBuilder> builders;
+        builders.reserve(results.size());
+        for (auto& r : results) {
+            builders.push_back(std::move(r.index_builder));
+        }
+        TimeIndex merged = TimeIndex::merge(builders);
+        merged.save_to_file(output_index_path);
     }
 
     if (emit_output) {

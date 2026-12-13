@@ -1,14 +1,20 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "memtrace/chunk_reader.hpp"
 #include "memtrace/line_parser.hpp"
+#include "memtrace/time_index.hpp"
 
 namespace {
 
@@ -227,6 +233,180 @@ TEST(ChunkReaderTest, OversizedLineSpanningMultipleChunksDoesNotCrashOrDuplicate
     EXPECT_EQ(s.valid_records, 1u);
     EXPECT_EQ(s.malformed_records, 1u);
     EXPECT_EQ(s.malformed_by_reason[static_cast<size_t>(MalformedReason::LineTooLong)], 1u);
+}
+
+std::string format_utc_ms(int64_t offset_ms) {
+    int64_t sec_total = offset_ms / 1000;
+    int ms = static_cast<int>(offset_ms % 1000);
+    int sec = static_cast<int>(sec_total % 60);
+    int min = static_cast<int>((sec_total / 60) % 60);
+    int hour = 12 + static_cast<int>(sec_total / 3600);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "2026-12-13T%02d:%02d:%02d.%03dZ", hour, min, sec, ms);
+    return std::string(buf);
+}
+
+TEST(TimeIndexTest, ThousandRandomQueriesMatchBruteForceAcrossParallelBuilds) {
+    // 12,000 sorted records spanning ~25 seconds (with sparse gap between seconds 10 and 15)
+    // plus interspersed malformed lines and CRLF endings to test edge offsets & chunk splits.
+    std::ostringstream tsv;
+    std::mt19937 rng(12345);
+    std::uniform_int_distribution<int> lat_dist(20, 400);
+    std::uniform_int_distribution<int> bank_dist(0, 15);
+    std::uniform_int_distribution<int> ecc_dist(0, 99);
+
+    int64_t base_epoch_ms = 0;
+    ASSERT_TRUE(memtrace::parse_timestamp_utc_ms("2026-12-13T12:00:00.000Z", base_epoch_ms));
+
+    std::vector<int64_t> all_ts;
+    all_ts.reserve(12000);
+    int64_t cur_offset_ms = 0;
+    for (int i = 0; i < 12000; ++i) {
+        if (i == 5000) {
+            cur_offset_ms = 15000;  // 5-second sparse gap
+        } else if (i % 5 == 0) {
+            cur_offset_ms += 2;
+        }
+        all_ts.push_back(base_epoch_ms + cur_offset_ms);
+        int bank = bank_dist(rng);
+        int lat = lat_dist(rng);
+        int e = ecc_dist(rng);
+        const char* ecc = (e < 2) ? "uncorrectable" : ((e < 10) ? "correctable" : "OK");
+        tsv << format_utc_ms(cur_offset_ms) << "\tstack_0" << (i % 8) << "\t"
+            << (i % 8) << "\t" << bank << "\t" << (100 + i) << "\t" << (i % 64)
+            << "\tREAD\t" << lat << "\t61.25\t" << ecc << ((i % 3 == 0) ? "\r\n" : "\n");
+        if (i % 250 == 0) {
+            tsv << "MALFORMED_LINE_IN_MIDDLE\n";
+        }
+    }
+
+    TempFile in("time_index_12k.tsv", tsv.str());
+    TempFile idx1_file("idx1.mtidx");
+    TempFile idx4_file("idx4.mtidx");
+    TempFile idx8_file("idx8.mtidx");
+
+    memtrace::parse_file_multithreaded(in.str(), "", 1, idx1_file.str());
+    memtrace::parse_file_multithreaded(in.str(), "", 4, idx4_file.str());
+    memtrace::parse_file_multithreaded(in.str(), "", 8, idx8_file.str());
+
+    // Parallel builds across 1, 4, 8 threads must produce byte-identical .idx files
+    EXPECT_EQ(idx1_file.read_all(), idx4_file.read_all());
+    EXPECT_EQ(idx1_file.read_all(), idx8_file.read_all());
+
+    memtrace::TimeIndex loaded = memtrace::TimeIndex::load_from_file(idx4_file.str());
+    ASSERT_GT(loaded.bucket_count(), 0u);
+
+    std::uniform_int_distribution<int64_t> q_dist(base_epoch_ms - 1000, all_ts.back() + 1000);
+    std::uniform_int_distribution<int> q_bank_dist(-1, 16);  // -1 = no bank filter, 16 = unseen bank
+
+    // Build an in-memory ground-truth table of all valid records for fast 1,000-query brute-force oracle
+    struct SimpleRec {
+        int64_t ts_ms;
+        uint16_t bank;
+        uint32_t lat;
+        EccStatus ecc;
+    };
+    std::vector<SimpleRec> oracle_recs;
+    oracle_recs.reserve(12000);
+    {
+        std::ifstream fin(in.str(), std::ios::binary);
+        std::string line;
+        while (std::getline(fin, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            ParsedRecord rec{};
+            MalformedReason mr = MalformedReason::EmptyLine;
+            if (memtrace::parse_line(line, rec, mr)) {
+                oracle_recs.push_back({rec.timestamp_ms, rec.bank, rec.latency_ns, rec.ecc_status});
+            }
+        }
+    }
+    ASSERT_EQ(oracle_recs.size(), 12000u);
+
+    for (int q = 0; q < 1000; ++q) {
+        int64_t a = q_dist(rng);
+        int64_t b = q_dist(rng);
+        if (a > b) {
+            std::swap(a, b);
+        }
+        // Force occasional single-bucket sub-second queries (q % 10 == 0)
+        if (q % 10 == 0) {
+            a = all_ts[static_cast<size_t>(q * 11 % all_ts.size())];
+            b = a + 200;
+        }
+        int bf = q_bank_dist(rng);
+        std::optional<uint16_t> bank = (bf < 0) ? std::nullopt : std::optional<uint16_t>(static_cast<uint16_t>(bf));
+
+        uint64_t exp_count = 0;
+        uint32_t exp_min = std::numeric_limits<uint32_t>::max();
+        uint32_t exp_max = 0;
+        uint64_t exp_corr = 0;
+        uint64_t exp_uncorr = 0;
+        for (const auto& r : oracle_recs) {
+            if (r.ts_ms < a || r.ts_ms > b) {
+                continue;
+            }
+            if (bank.has_value() && r.bank != *bank) {
+                continue;
+            }
+            ++exp_count;
+            exp_min = std::min(exp_min, r.lat);
+            exp_max = std::max(exp_max, r.lat);
+            if (r.ecc == EccStatus::Correctable) {
+                ++exp_corr;
+            } else if (r.ecc == EccStatus::Uncorrectable) {
+                ++exp_uncorr;
+            }
+        }
+
+        auto actual = loaded.query(in.str(), a, b, bank);
+        ASSERT_EQ(actual.count, exp_count) << "q=" << q << " from=" << a << " to=" << b;
+        ASSERT_EQ(actual.correctable_ecc, exp_corr) << "q=" << q;
+        ASSERT_EQ(actual.uncorrectable_ecc, exp_uncorr) << "q=" << q;
+        if (exp_count > 0) {
+            ASSERT_EQ(actual.min_latency_ns, exp_min) << "q=" << q;
+            ASSERT_EQ(actual.max_latency_ns, exp_max) << "q=" << q;
+        }
+
+        // Also cross-check the disk-based query_brute_force() helper on a 25-query sample
+        if (q < 25) {
+            auto disk_bf = memtrace::query_brute_force(in.str(), a, b, bank);
+            ASSERT_EQ(disk_bf.count, exp_count) << "disk q=" << q;
+            ASSERT_EQ(disk_bf.correctable_ecc, exp_corr) << "disk q=" << q;
+            ASSERT_EQ(disk_bf.uncorrectable_ecc, exp_uncorr) << "disk q=" << q;
+        }
+    }
+}
+
+TEST(TimeIndexTest, RejectsNonMonotonicTimestamps) {
+    std::ostringstream tsv;
+    // Construct a file large enough (>128 KB) to split across 2+ workers with an out-of-order timestamp
+    for (int i = 0; i < 3000; ++i) {
+        int64_t ms = (i == 2500) ? 100 : (i * 10);
+        tsv << format_utc_ms(ms) << "\tstack_00\t0\t0\t1\t2\tREAD\t40\t55.0\tOK\n";
+    }
+    TempFile in("unsorted.tsv", tsv.str());
+    TempFile idx("unsorted.idx");
+    EXPECT_THROW(memtrace::parse_file_multithreaded(in.str(), "", 4, idx.str()), std::runtime_error);
+}
+
+TEST(TimeIndexTest, EmptyFileIndexBuildsAndQueriesSafely) {
+    TempFile in("empty_idx.tsv", "");
+    TempFile idx("empty.idx");
+    memtrace::parse_file_multithreaded(in.str(), "", 4, idx.str());
+
+    memtrace::TimeIndex loaded = memtrace::TimeIndex::load_from_file(idx.str());
+    EXPECT_EQ(loaded.bucket_count(), 0u);
+
+    int64_t t1 = 0;
+    int64_t t2 = 0;
+    ASSERT_TRUE(memtrace::parse_query_timestamp_utc_ms("2026-12-13T12:00:00Z", t1));
+    ASSERT_TRUE(memtrace::parse_query_timestamp_utc_ms("2026-12-13T12:01:00Z", t2));
+    auto res = loaded.query(in.str(), t1, t2, std::nullopt);
+    EXPECT_EQ(res.count, 0u);
+    EXPECT_EQ(res.min_latency_ns, 0u);
+    EXPECT_EQ(res.max_latency_ns, 0u);
 }
 
 }  // namespace

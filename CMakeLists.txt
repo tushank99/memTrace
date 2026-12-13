@@ -7,12 +7,14 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(MEMTRACE_BUILD_TESTS "Build GoogleTest unit tests" ON)
 option(MEMTRACE_ENABLE_SANITIZERS "Enable ASan/UBSan in non-MSVC Debug builds" OFF)
+set(MEMTRACE_SANITIZER "OFF" CACHE STRING "Sanitizer mode: OFF, ASAN_UBSAN, or TSAN")
 
 find_package(Threads REQUIRED)
 
 add_library(memtrace_core STATIC
     cpp/src/line_parser.cpp
     cpp/src/chunk_reader.cpp
+    cpp/src/time_index.cpp
 )
 
 target_include_directories(memtrace_core
@@ -25,30 +27,45 @@ target_link_libraries(memtrace_core
         Threads::Threads
 )
 
+if(MEMTRACE_ENABLE_SANITIZERS AND MEMTRACE_SANITIZER STREQUAL "OFF")
+    set(MEMTRACE_SANITIZER "ASAN_UBSAN")
+endif()
+
 if(MSVC)
     target_compile_options(memtrace_core PRIVATE /W4 /permissive-)
 else()
     target_compile_options(memtrace_core PRIVATE -Wall -Wextra -Wpedantic)
-    if(MEMTRACE_ENABLE_SANITIZERS AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+    if(MEMTRACE_SANITIZER STREQUAL "ASAN_UBSAN")
         target_compile_options(memtrace_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
         target_link_options(memtrace_core PUBLIC -fsanitize=address,undefined)
+    elseif(MEMTRACE_SANITIZER STREQUAL "TSAN")
+        target_compile_options(memtrace_core PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(memtrace_core PUBLIC -fsanitize=thread)
     endif()
 endif()
 
 add_executable(memtrace_parser
     cpp/src/main.cpp
 )
+target_link_libraries(memtrace_parser PRIVATE memtrace_core)
 
-target_link_libraries(memtrace_parser
-    PRIVATE
-        memtrace_core
+add_executable(memtrace_query
+    cpp/src/query_main.cpp
 )
+target_link_libraries(memtrace_query PRIVATE memtrace_core)
 
-if(MSVC)
-    target_compile_options(memtrace_parser PRIVATE /W4 /permissive-)
-else()
-    target_compile_options(memtrace_parser PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+add_executable(memtrace_bench_index
+    cpp/src/bench_index_main.cpp
+)
+target_link_libraries(memtrace_bench_index PRIVATE memtrace_core)
+
+foreach(tgt memtrace_parser memtrace_query memtrace_bench_index)
+    if(MSVC)
+        target_compile_options(${tgt} PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(${tgt} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endforeach()
 
 if(MEMTRACE_BUILD_TESTS)
     include(FetchContent)
@@ -75,6 +92,10 @@ if(MEMTRACE_BUILD_TESTS)
         target_compile_options(memtrace_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 
-    include(GoogleTest)
-    gtest_discover_tests(memtrace_tests)
+    if(MEMTRACE_SANITIZER STREQUAL "TSAN")
+        add_test(NAME memtrace_tests COMMAND memtrace_tests)
+    else()
+        include(GoogleTest)
+        gtest_discover_tests(memtrace_tests)
+    endif()
 endif()

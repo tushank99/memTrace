@@ -14,10 +14,12 @@ MemTrace ingests simulated DRAM/HBM test telemetry through a **multithreaded C++
 
 ## Core Pipeline
 
-1. **C++17 Telemetry Ingestion (`memtrace_parser`)**
+1. **C++17 Telemetry Ingestion & Time-Bucketed Index (`memtrace_parser`, `memtrace_query`)**
    - Splits input files into newline-aligned byte ranges across worker threads (`std::thread`), preserving deterministic output ordering and ensuring `\r\n` boundaries and EOF lines without trailing newlines are never split or duplicated.
-   - Parses records zero-copy with `std::string_view` and strict `std::from_chars` validation (full-slice consumption, finite floats, bounded line length `<= 4096` bytes).
+   - Parses records zero-copy with `std::string_view` and strict `std::from_chars` validation (full-slice consumption, finite floats, bounded line length `<= 4096` bytes) plus lock-free arithmetic UTC `epoch_ms` conversion.
    - Streams validated rows into bounded per-worker buffers/spill files to keep Peak RSS flat, while categorizing malformed lines by failure reason without crashing.
+   - Optionally builds a parallel **Structure-of-Arrays (SoA)** `TimeIndex` (`--index <path.idx>`) per worker and merges buckets deterministically, validating non-decreasing timestamps across chunk boundaries and storing per-bucket byte offsets plus per-bank `count`, `min/max latency_ns`, and ECC counts.
+   - `memtrace_query` binary-searches bucket start times (`std::lower_bound` / `std::upper_bound`), answers covered middle buckets from stored SoA aggregates in $O(1)$ per bucket, and scans only the two edge buckets on disk.
 
 2. **Verification, Regression Detection & Failure Signatures (`python/memtrace`)**
    - Computes global correctable/uncorrectable ECC rates, latency quantiles (`P50`, `P95`, `P99`), per-bank error rates (`min_bank_samples >= 30`), and high-temperature (`>= 80 °C`) vs. normal-temperature error deltas alongside Pearson correlation.
@@ -51,11 +53,21 @@ Each record contains 10 tab-separated (`\t`) fields (`\n` or `\r\n` terminated):
 
 ## How to Build & Run
 
-### 1. C++17 Parser & GoogleTest
+### 1. C++17 Parser, TimeIndex Query & Sanitizers
 ```bash
+# Release build + GoogleTest (includes 1,000-query brute-force parity test)
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+
+# Parse + build parallel TimeIndex, then run an indexed time-range + bank query
+./build/memtrace_parser --input batch.tsv --output batch.csv --index batch.idx --threads 8
+./build/memtrace_query --input batch.tsv --index batch.idx \
+  --from 2026-12-13T12:01:00.000Z --to 2026-12-13T12:05:00.000Z --bank 3
+
+# Separate sanitizer builds (ASan+UBSan and ThreadSanitizer)
+cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug -DMEMTRACE_SANITIZER=ASAN_UBSAN && cmake --build build-asan -j && ctest --test-dir build-asan --output-on-failure
+cmake -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DMEMTRACE_SANITIZER=TSAN && cmake --build build-tsan -j && ctest --test-dir build-tsan --output-on-failure
 ```
 
 ### 2. Python Tests & End-to-End Pipeline
@@ -108,6 +120,26 @@ docker run --rm -e BENCH_DIR=/tmp/memtrace_bench -e NUM_RECORDS=8000000 -e RUNS=
 | 8 | 7.7455 | 1,032,855 | 2.33x | 57.77 |
 
 Peak RSS remains bounded (`12.2–57.8 MB`) on a ~501 MiB input file via 1 MB streaming read blocks and bounded 4 MB spill buffers. Because each run writes a full validated CSV output to container overlayfs, dirty-page writeback introduces I/O contention at 4 threads, while 8 threads reaches **1.03M records/s** (`2.33x` speedup on 4 physical / 8 logical cores).
+
+### TimeIndex Query Latency (8,000,000 Records)
+
+Measured in Release mode (`memtrace_bench_index`) on the same `8,000,000`-record (`525.4 MB`) dataset across `1,000` random `[T1, T2]` + optional `--bank B` queries (`601` 1-second buckets, `9,607` per-bank entries):
+
+| Metric | Indexed (`TimeIndex`) | Brute-Force Full Scan |
+|---|---:|---:|
+| Index Build Time (8 threads) | `885.55 ms` | — |
+| Index File Size (`.idx`) | `365,151 bytes` (~357 KB) | — |
+| Median Query Latency | `11.70 ms` | `3,762.28 ms` (`321.6x` slower) |
+| P95 Query Latency | `17.52 ms` | `3,982.63 ms` |
+
+### Memory Layout Optimization (`valgrind --tool=massif`)
+
+Profiled on a `1,000,000`-record, 10-hour telemetry span (`36,000` 1s buckets, `474,749` per-bank entries) comparing a `std::map<int64_t, std::map<uint16_t, ...>>` Array-of-Structs (AoS) builder against the contiguous Structure-of-Arrays (SoA) `TimeIndex` with `reserve()` and O(1) move-merge:
+
+| Implementation | Peak Heap (`valgrind --tool=massif`) | Build Time (Release) |
+|---|---:|---:|
+| Before: `std::map` AoS (1 thread) | `45.14 MB` | `647.67 ms` |
+| **After: SoA + `reserve()` + O(1) move-merge** | **`22.10 MB` (-51.0%)** | **`566.40 ms` (1T) / `255.73 ms` (8T)** |
 
 ---
 

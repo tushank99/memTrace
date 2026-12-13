@@ -39,6 +39,7 @@ enum class MalformedReason : uint8_t {
 struct ParsedRecord {
     std::string_view timestamp;
     std::string_view stack;
+    int64_t timestamp_ms = 0;
     uint16_t channel = 0;
     uint16_t bank = 0;
     uint32_t row = 0;

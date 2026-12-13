@@ -45,8 +45,18 @@ constexpr int days_in_month(int year, int month) noexcept {
     return kDays[static_cast<size_t>(month - 1)];
 }
 
-// Fixed format: YYYY-MM-DDTHH:MM:SS.mmmZ (24 chars)
-bool validate_timestamp(std::string_view ts) noexcept {
+constexpr int64_t days_from_civil(int y, int m, int d) noexcept {
+    y -= (m <= 2);
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy =
+        (153 * (static_cast<unsigned>(m) + (m > 2 ? -3 : 9)) + 2) / 5 +
+        static_cast<unsigned>(d) - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+bool validate_and_extract_timestamp(std::string_view ts, int64_t& out_ms) noexcept {
     if (ts.size() != 24) {
         return false;
     }
@@ -82,7 +92,16 @@ bool validate_timestamp(std::string_view ts) noexcept {
     if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
         return false;
     }
-    return millis >= 0 && millis <= 999;
+    if (millis < 0 || millis > 999) {
+        return false;
+    }
+    int64_t days = days_from_civil(year, month, day);
+    out_ms = days * 86400000LL +
+             static_cast<int64_t>(hour) * 3600000LL +
+             static_cast<int64_t>(minute) * 60000LL +
+             static_cast<int64_t>(second) * 1000LL +
+             static_cast<int64_t>(millis);
+    return true;
 }
 
 bool validate_stack(std::string_view stack) noexcept {
@@ -323,6 +342,29 @@ std::string_view to_string(MalformedReason reason) noexcept {
     return "UNKNOWN";
 }
 
+bool parse_timestamp_utc_ms(std::string_view ts, int64_t& out_ms) noexcept {
+    return validate_and_extract_timestamp(ts, out_ms);
+}
+
+bool parse_query_timestamp_utc_ms(std::string_view ts, int64_t& out_ms) noexcept {
+    if (ts.size() == 24) {
+        return validate_and_extract_timestamp(ts, out_ms);
+    }
+    if (ts.size() == 20 && ts[19] == 'Z') {
+        char buf[24];
+        for (size_t i = 0; i < 19; ++i) {
+            buf[i] = ts[i];
+        }
+        buf[19] = '.';
+        buf[20] = '0';
+        buf[21] = '0';
+        buf[22] = '0';
+        buf[23] = 'Z';
+        return validate_and_extract_timestamp(std::string_view(buf, 24), out_ms);
+    }
+    return false;
+}
+
 bool parse_line(std::string_view line, ParsedRecord& out, MalformedReason& reason) noexcept {
     if (line.empty()) {
         reason = MalformedReason::EmptyLine;
@@ -364,7 +406,8 @@ bool parse_line(std::string_view line, ParsedRecord& out, MalformedReason& reaso
         return false;
     }
 
-    if (!validate_timestamp(fields[0])) {
+    int64_t timestamp_ms = 0;
+    if (!validate_and_extract_timestamp(fields[0], timestamp_ms)) {
         reason = MalformedReason::InvalidTimestamp;
         return false;
     }
@@ -421,6 +464,7 @@ bool parse_line(std::string_view line, ParsedRecord& out, MalformedReason& reaso
 
     out.timestamp = fields[0];
     out.stack = fields[1];
+    out.timestamp_ms = timestamp_ms;
     out.channel = channel;
     out.bank = bank;
     out.row = row;
