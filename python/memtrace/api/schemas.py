@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -56,6 +56,31 @@ class BatchRecordResponse(BaseModel):
     report_json: Dict[str, Any]
 
 
+class BatchSummaryItem(BaseModel):
+    batch_id: str
+    created_at: datetime
+    valid_records: int
+    total_lines: int
+    malformed_records: int
+    regression_detected: bool
+    data_quality_warning: bool
+    insufficient_data: bool
+    p99_ns: Optional[float]
+    uncorrectable_ecc_rate: Optional[float]
+    p99_baseline_mean_ns: Optional[float]
+    baseline_id: Optional[str]
+    fault_flags: List[str]
+
+
+class BatchListResponse(BaseModel):
+    items: List[BatchSummaryItem]
+    total: int
+    evaluated_total: int
+    regressions_total: int
+    limit: int
+    offset: int
+
+
 class RegressionSummaryItem(BaseModel):
     batch_id: str
     created_at: datetime
@@ -67,4 +92,5 @@ class RegressionSummaryItem(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
+    api: str
     database: str

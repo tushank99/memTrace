@@ -11,3 +11,12 @@ outputs/
 *.tsv
 !tests/fixtures/*
 .DS_Store
+dashboard/node_modules/
+dashboard/dist/
+.env
+.env.local
+.env.*.local
+dashboard/.env
+dashboard/.env.local
+!.env.example
+!dashboard/.env.example

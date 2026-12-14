@@ -1,0 +1,14 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY python/requirements-api.txt /app/python/requirements-api.txt
+RUN pip install --no-cache-dir -r /app/python/requirements-api.txt
+
+COPY python/memtrace/__init__.py /app/python/memtrace/__init__.py
+COPY python/memtrace/api /app/python/memtrace/api
+
+ENV PYTHONPATH=/app/python
+ENV ENVIRONMENT=production
+
+CMD ["sh", "-c", "uvicorn memtrace.api.app:app --host 0.0.0.0 --port ${PORT:-8000}"]

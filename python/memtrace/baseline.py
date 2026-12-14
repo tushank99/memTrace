@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -101,7 +101,10 @@ def _summarize_metric(values: Sequence[float]) -> Dict[str, Any]:
     }
 
 
-def fit_golden_baseline(csv_paths: Sequence[Path]) -> Dict[str, Any]:
+def fit_golden_baseline(
+    csv_paths: Sequence[Path],
+    baseline_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Fit golden baseline statistics across K clean batches."""
     if not csv_paths:
         raise ValueError("At least one clean CSV file is required to fit the golden baseline")
@@ -124,9 +127,19 @@ def fit_golden_baseline(csv_paths: Sequence[Path]) -> Dict[str, Any]:
         for k in metric_keys:
             series[k].append(float(m[k]))
 
+    metrics_summary = {k: _summarize_metric(series[k]) for k in metric_keys}
+    if baseline_id is None:
+        digest = hashlib.sha256(
+            json.dumps(metrics_summary, sort_keys=True, allow_nan=False).encode("utf-8")
+        ).hexdigest()[:8]
+        resolved_id = f"golden_{len(csv_paths)}b_{digest}"
+    else:
+        resolved_id = baseline_id
+
     baseline = {
+        "baseline_id": resolved_id,
         "num_batches": len(csv_paths),
-        "metrics": {k: _summarize_metric(series[k]) for k in metric_keys},
+        "metrics": metrics_summary,
     }
     return sanitize_json_value(baseline)
 

@@ -179,6 +179,10 @@ jobs:
               with urllib.request.urlopen(req) as resp:
                   assert resp.status == 201, resp.status
 
+          with urllib.request.urlopen("http://127.0.0.1:8000/batches?limit=50&offset=0") as resp:
+              listed = json.loads(resp.read())
+              assert listed["total"] == 2 and listed["regressions_total"] == 1, listed
+
           with urllib.request.urlopen("http://127.0.0.1:8000/batches/ci_faulty_702/report") as resp:
               body = json.loads(resp.read())
               assert body["regression_detected"] is True
@@ -187,3 +191,22 @@ jobs:
               regs = json.loads(resp.read())
               assert len(regs) == 1 and regs[0]["batch_id"] == "ci_faulty_702", regs
           PY
+
+  dashboard-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Install and build dashboard
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build

@@ -25,6 +25,9 @@ services:
     environment:
       DATABASE_URL: postgresql://memtrace:memtrace@postgres:5432/memtrace
       PYTHONPATH: /app/python
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      INGEST_API_KEY: ${INGEST_API_KEY:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
     ports:
       - "8000:8000"
     healthcheck:

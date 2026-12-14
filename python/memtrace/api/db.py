@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from typing import Any, Dict, List, Optional
 
@@ -22,8 +23,18 @@ CREATE TABLE IF NOT EXISTS batches (
 );
 
 CREATE INDEX IF NOT EXISTS idx_batches_regression_created
-    ON batches (regression_detected, created_at DESC);
+    ON batches (regression_detected, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_batches_created_id
+    ON batches (created_at DESC, id DESC);
 """
+
+
+def _finite_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
 
 
 class DuplicateBatchError(Exception):
@@ -69,7 +80,6 @@ class BatchRepository:
         regression_detected: bool,
         report_json: Dict[str, Any],
     ) -> Dict[str, Any]:
-        # Strict JSON serialization check (forbids NaN/Infinity before DB JSONB cast)
         serialized = json.dumps(report_json, allow_nan=False)
         parsed_safe = json.loads(serialized)
 
@@ -131,13 +141,84 @@ class BatchRepository:
             "report_json": row[6],
         }
 
+    def list_batches(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        regression_only: bool = False,
+    ) -> Dict[str, Any]:
+        counts_sql = """
+            SELECT
+                COUNT(*)::bigint,
+                COUNT(*) FILTER (
+                    WHERE NOT COALESCE((report_json->>'insufficient_data')::boolean, FALSE)
+                )::bigint,
+                COUNT(*) FILTER (WHERE regression_detected = TRUE)::bigint
+            FROM batches;
+        """
+        where_clause = "WHERE regression_detected = TRUE" if regression_only else ""
+        items_sql = f"""
+            SELECT
+                id,
+                created_at,
+                valid_records,
+                total_lines,
+                malformed_records,
+                regression_detected,
+                COALESCE((report_json->>'data_quality_warning')::boolean, FALSE) AS data_quality_warning,
+                COALESCE((report_json->>'insufficient_data')::boolean, FALSE) AS insufficient_data,
+                (report_json->'metrics'->>'p99_ns')::double precision AS p99_ns,
+                (report_json->'metrics'->>'uncorrectable_ecc_rate')::double precision AS uncorrectable_ecc_rate,
+                (report_json->'baseline_comparison'->>'p99_baseline_mean_ns')::double precision AS p99_baseline_mean_ns,
+                report_json->>'baseline_id' AS baseline_id,
+                COALESCE(report_json->'fault_flags', '[]'::jsonb) AS fault_flags
+            FROM batches
+            {where_clause}
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s OFFSET %s;
+        """
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(counts_sql)
+                total_all, evaluated_total, regressions_total = cur.fetchone()
+                cur.execute(items_sql, (limit, offset))
+                rows = cur.fetchall()
+
+        total_filtered = int(regressions_total if regression_only else total_all)
+        items = [
+            {
+                "batch_id": r[0],
+                "created_at": r[1],
+                "valid_records": int(r[2]),
+                "total_lines": int(r[3]),
+                "malformed_records": int(r[4]),
+                "regression_detected": bool(r[5]),
+                "data_quality_warning": bool(r[6]),
+                "insufficient_data": bool(r[7]),
+                "p99_ns": _finite_float(r[8]),
+                "uncorrectable_ecc_rate": _finite_float(r[9]),
+                "p99_baseline_mean_ns": _finite_float(r[10]),
+                "baseline_id": r[11],
+                "fault_flags": list(r[12]) if r[12] is not None else [],
+            }
+            for r in rows
+        ]
+        return {
+            "items": items,
+            "total": total_filtered,
+            "evaluated_total": int(evaluated_total),
+            "regressions_total": int(regressions_total),
+            "limit": limit,
+            "offset": offset,
+        }
+
     def list_regressions(self, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
         sql = """
             SELECT id, created_at, valid_records, total_lines, malformed_records,
                    COALESCE(report_json->'fault_flags', '[]'::jsonb)
             FROM batches
             WHERE regression_detected = TRUE
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT %s OFFSET %s;
         """
         with self.pool.connection() as conn:

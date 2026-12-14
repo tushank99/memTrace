@@ -73,13 +73,14 @@ PY
 
   if [[ "$POST_TO_API" == "1" ]]; then
     python3 - "$rep" "$API_URL" <<'PY'
-import json, sys, urllib.request
+import json, os, sys, urllib.request
 from pathlib import Path
 
 rep = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 api = sys.argv[2].rstrip("/")
+api_key = os.environ.get("INGEST_API_KEY", "").strip()
 
-with urllib.request.urlopen(f"{api}/health", timeout=5) as h:
+with urllib.request.urlopen(f"{api}/health", timeout=10) as h:
     if h.status != 200:
         raise RuntimeError(f"API healthcheck failed: {h.status}")
 
@@ -91,13 +92,16 @@ payload = {
     "regression_detected": rep["regression_detected"],
     "report_json": rep,
 }
+headers = {"Content-Type": "application/json"}
+if api_key:
+    headers["X-API-Key"] = api_key
 req = urllib.request.Request(
     f"{api}/batches",
     data=json.dumps(payload, allow_nan=False).encode("utf-8"),
-    headers={"Content-Type": "application/json"},
+    headers=headers,
     method="POST",
 )
-with urllib.request.urlopen(req, timeout=10) as resp:
+with urllib.request.urlopen(req, timeout=15) as resp:
     print(f"  POST /batches -> HTTP {resp.status} (batch_id={rep['batch_id']})")
 PY
   fi

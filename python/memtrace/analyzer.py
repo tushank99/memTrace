@@ -89,9 +89,14 @@ def analyze_dataframe(
         key=lambda x: (-x["count"], x["signature_id"]),
     )
 
+    baseline_id = str(
+        baseline.get("baseline_id") or f"golden_{baseline.get('num_batches', 0)}b"
+    )
+
     if valid_records < thresholds.min_batch_records:
         report = {
             "batch_id": batch_id,
+            "baseline_id": baseline_id,
             "total_lines": total_lines,
             "valid_records": valid_records,
             "malformed_records": malformed_records,
@@ -234,6 +239,7 @@ def analyze_dataframe(
 
     report = {
         "batch_id": batch_id,
+        "baseline_id": baseline_id,
         "total_lines": total_lines,
         "valid_records": valid_records,
         "malformed_records": malformed_records,
